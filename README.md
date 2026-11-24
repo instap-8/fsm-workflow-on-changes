@@ -60,9 +60,15 @@ Projekt dokłada handlery:
 ```dockerfile
 FROM ghcr.io/instap-8/fsm-workflow-on-changes:0.1.0
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN pip install -r requirements.txt && pip check
 COPY . .
 ```
+
+`requirements.txt` to zależności handlerów, instalowane obok biblioteki - jej samej tam nie ma
+(daje ją obraz; wpis `git+https://...` by nie przeszedł, w obrazie nie ma gita). Wersja sprzeczna
+z zależnościami biblioteki (np. `httpx<0.27`) pip tylko wypisuje jako ERROR i instaluje dalej;
+`pip check` zatrzymuje wtedy build. Projekt bez zależności pomija oba kroki, ale gdy dopisze
+`requirements.txt` bez nich, worker nie wstanie: handler zgłosi `ModuleNotFoundError`.
 
 Projekt pinuje dokładną wersję (tagu `latest` nie ma), więc nowa wersja biblioteki nie zmienia
 działającego workera, dopóki projekt nie podbije `FROM`.
