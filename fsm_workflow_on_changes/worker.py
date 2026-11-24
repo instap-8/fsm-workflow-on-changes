@@ -1,0 +1,157 @@
+"""Pętla workera: czeka na pracę, bierze proces, woła handler jego stanu i odpowiada przejściem
+albo `fail_process`. Na co czeka i czemu tak: README, „Jak czeka na pracę”.
+"""
+
+import logging
+import os
+import signal
+import socket
+import time
+import traceback
+from pathlib import Path
+
+from . import handler_files, instap
+from .listener import Listener
+from .wakeups import Wakeups
+
+log = logging.getLogger(__name__)
+
+WORKER_ID = f"{socket.gethostname()}_{os.getpid()}"
+# Sekundy między przeglądami całości. Przegląd bierze procesy, o których strumień nie powie
+# (minął `wake_at`, zdarzenie zginęło, strumień nie działa), więc to zarazem najdłuższe czekanie.
+POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "60"))
+# Błąd ląduje w `last_error` procesu - koniec śladu stosu wystarczy.
+ERROR_LIMIT = 2000
+
+
+def run() -> None:
+    worker = Worker(handler_files.load(Path("handlers")))
+    signal.signal(signal.SIGTERM, worker.stop)
+    signal.signal(signal.SIGINT, worker.stop)
+    worker.run()
+
+
+def claimable(handlers: dict[str, dict]) -> dict[str, str]:
+    """Procesy, które worker może wziąć: warunki `claim_process` poza `wake_at`. Slug stanu jest
+    unikalny w całej instancji, więc lista stanów wystarcza. `workflow` idzie pierwszy, bo
+    strumień zmian przekazuje do Realtime pierwszy prosty warunek, a `in` mieści tam do 100
+    wartości - workflow jest mniej niż stanów."""
+    return {
+        "workflow": f"in.({','.join(handlers)})",
+        "current_state": f"in.({','.join(state for states in handlers.values() for state in states)})",
+        "done": "is.false",
+        "locked_by": "is.null",
+        "last_error": "is.null",
+    }
+
+
+class Worker:
+    def __init__(self, handlers: dict[str, dict[str, handler_files.Handler]]):
+        self.handlers = handlers
+        self.claimable = claimable(handlers)
+        self.wakeups = Wakeups()
+        self.listener = Listener({**self.claimable, "select": "workflow"}, self.wakeups)
+        # Sprawdzane między procesami, nigdy w środku: handler przerwany w połowie zostawia
+        # część roboty bez przejścia.
+        self.stopping = False
+
+    def run(self) -> None:
+        for workflow, states in self.handlers.items():
+            log.info(f"{workflow}: {', '.join(states)}")
+        self.listener.start()
+
+        # Start to przegląd całości: procesy z czasu, gdy workera nie było.
+        sweep_at = time.monotonic()
+        while not self.stopping:
+            # Zdarzenie podaje swój workflow i nie odsuwa przeglądu całości - inaczej przy stałym
+            # ruchu nie wypadłby nigdy. Przegląd, nie strumień, daje pewność: bierze zgubione
+            # zdarzenia i procesy, którym minął `wake_at` (upływ czasu nie zapisuje procesu).
+            # Nowe połączenie strumienia prosi o przegląd od razu.
+            due = self.wakeups.wait(sweep_at - time.monotonic())
+            if due is None:
+                due = set(self.handlers)
+                sweep_at = time.monotonic() + POLL_INTERVAL
+            # Po jednym procesie z każdego workflow na raz, aż wszystkie oddadzą `[]`:
+            # pracowity workflow nie zagłodzi reszty.
+            while due:
+                due = {workflow for workflow in due if self.work(workflow)}
+        log.info("worker zatrzymany")
+
+    def stop(self, signum, _frame) -> None:
+        self.stopping = True
+        self.wakeups.now()
+        log.info(f"{signal.Signals(signum).name}: kończę bieżący proces i wychodzę")
+
+    def work(self, workflow: str) -> bool:
+        """Bierze i obsługuje jeden proces workflow. False, gdy nie było nic do wzięcia."""
+        if self.stopping:
+            return False
+        try:
+            claimed = instap.post(
+                "fsm",
+                "rpc/claim_process",
+                {"p_workflow": workflow, "p_states": list(self.handlers[workflow]), "p_worker_id": WORKER_ID},
+            )
+        except instap.InstapError as error:
+            log.error(f"claim_process {workflow}: {error}")
+            return False
+        if not claimed:
+            return False
+
+        process = claimed[0]
+        slug, state = process["process_slug"], process["current_state"]
+        log.info(f"{slug}: {workflow}/{state}")
+        try:
+            action, payload = checked(self.handlers[workflow][state](slug, process["payload"], process["data"]))
+        except Exception as error:
+            self.fail(slug, describe(error))
+            return True
+        try:
+            instap.post("fsm", "transition", {"process": slug, "action": action, "payload": payload})
+        except instap.InstapError as error:
+            self.fail(slug, f"transition {action}: {error}")
+            return True
+
+        log.info(f"{slug}: {state} -> {action}")
+        if payload and payload.get("wake_at"):
+            self.set_wake_at(slug, payload["wake_at"])
+        return True
+
+    def fail(self, slug: str, error: str) -> None:
+        """Zwalnia proces z błędem w `last_error`. Czeka na „Ponów” w GUI albo przejście z
+        zewnątrz - handler działa poza Instapem, więc samo ponowienie powtórzyłoby jego skutki."""
+        log.error(f"{slug}: {error}")
+        try:
+            instap.post("fsm", "rpc/fail_process", {"p_process": slug, "p_worker_id": WORKER_ID, "p_error": error})
+        except instap.InstapError as e:
+            log.error(f"fail_process {slug}: {e}")
+
+    def set_wake_at(self, slug: str, wake_at: str) -> None:
+        """Handler może odłożyć następny przebieg na konkretną chwilę: `wake_at` w payloadzie.
+        Przejście ustawia `wake_at` z `delay` akcji, więc nadpisujemy go dopiero po nim. Błąd nie
+        cofa przejścia - proces obudzi się wcześniej i handler ustawi termin ponownie."""
+        try:
+            instap.patch("fsm", "process", {"wake_at": wake_at}, {"slug": f"eq.{slug}"})
+        except instap.InstapError as error:
+            log.warning(f"{slug}: nie ustawiono wake_at={wake_at}: {error}")
+
+
+def checked(result) -> tuple[str, dict | None]:
+    """Handler zwraca `(akcja, payload)`. Inny kształt rozpakowany wprost dałby na procesie
+    mylące `too many values to unpack`, więc mówimy, co przyszło. Brak akcji to błąd workflow,
+    nie pauza: stan, w którym proces czeka, nie ma handlera."""
+    if not isinstance(result, tuple) or len(result) != 2:
+        raise TypeError(f"handler zwrócił {type(result).__name__}, oczekiwano (akcja, payload)")
+    action, payload = result
+    if not isinstance(action, str):
+        raise TypeError(f"handler zwrócił akcję {action!r}, oczekiwano nazwy akcji")
+    if payload is not None and not isinstance(payload, dict):
+        raise TypeError(f"handler zwrócił payload typu {type(payload).__name__}, oczekiwano słownika")
+    return action, payload
+
+
+def describe(error: Exception) -> str:
+    """`Typ: komunikat` z ostatnimi ramkami stosu - bez nich z rekordu procesu nie widać, na
+    którym kroku handlera to padło."""
+    trace = "".join(traceback.format_exception(type(error), error, error.__traceback__, limit=-4))
+    return trace.strip()[-ERROR_LIMIT:]

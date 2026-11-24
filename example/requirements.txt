@@ -1,0 +1,1 @@
+# Zależności handlerów. Biblioteki fsm-workflow-on-changes tu nie ma - jest w obrazie bazowym.
