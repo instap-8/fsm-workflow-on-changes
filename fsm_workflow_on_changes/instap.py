@@ -41,6 +41,12 @@ def patch(context: str, path: str, body, params: dict | None = None, headers: di
     return _send("PATCH", context, path, json=body, params=params, headers=headers)
 
 
+def delete(context: str, path: str, params: dict | None = None, headers: dict | None = None):
+    """Kasuje rekordy pasujące do `params` - bez nich PostgREST odmawia, więc pusty filtr nie
+    wyczyści tabeli."""
+    return _send("DELETE", context, path, params=params, headers=headers)
+
+
 def item(context: str, definition: str, slug: str, params: dict | None = None) -> dict | None:
     """Jeden rekord po slugu albo None."""
     rows = get(context, definition, {**(params or {}), "slug": f"eq.{slug}", "limit": "1"})

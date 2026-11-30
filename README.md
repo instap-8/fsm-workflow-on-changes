@@ -47,7 +47,7 @@ Wszystkie czasy z opisem: [`example/.env.example`](example/.env.example).
 - `wake_at` w zwróconym payloadzie odkłada następny przebieg na tę chwilę (po przejściu); worker
   weźmie proces przy pierwszym przeglądzie po niej.
 - Handler sięga do instancji przez `from fsm_workflow_on_changes import instap`
-  (`get`, `post`, `patch`, `item`, `insert`, `upsert`, `update` - jak `instap.py` w `fsm-worker`).
+  (`get`, `post`, `patch`, `delete`, `item`, `insert`, `upsert`, `update` - jak `instap.py` w `fsm-worker`).
 - SIGTERM i Ctrl+C kończą bieżący proces i zatrzymują worker.
 
 ## Obraz bazowy
