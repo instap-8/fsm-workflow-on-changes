@@ -8,9 +8,11 @@ przez workera mają `created_by` tego konta. Funkcje rekordów mają nazwy i arg
 
 import json
 import os
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import cache
+from urllib.parse import quote
 
 import httpx
 
@@ -23,6 +25,13 @@ STREAM_SILENCE = float(os.environ.get("STREAM_SILENCE", "45"))
 # httpx zamyka bezczynne połączenie po 5 s, a worker budzi się co `POLL_INTERVAL`:
 # bez tego każde pierwsze żądanie po ciszy płaciłoby za nowe połączenie TLS.
 KEEPALIVE = float(os.environ.get("KEEPALIVE", "90"))
+# Chwilowe zerwanie połączenia albo przeciążona brama: zapytanie, które da się powtórzyć bez skutków
+# ubocznych (`_repeatable`), ponawiamy po tych przerwach, zanim handler dostanie błąd. Bez 500:
+# z PostgREST to zwykle trwały błąd zapytania, powtórka nic nie da.
+RETRY_DELAYS = (1, 4, 15)
+RETRY_STATUS = frozenset({408, 429, 502, 503, 504})
+# Ponowienia mieszczą się w tylu sekundach od pierwszej próby: worker obsługuje procesy po kolei.
+RETRY_BUDGET = 40
 
 
 class InstapError(Exception):
@@ -47,6 +56,17 @@ def delete(context: str, path: str, params: dict | None = None, headers: dict | 
     return _send("DELETE", context, path, params=params, headers=headers)
 
 
+def get_all(context: str, path: str, params: dict | None = None, page: int = 1000) -> list:
+    """Wszystkie wiersze zapytania: PostgREST oddaje najwyżej `max_rows` naraz, więc czytamy
+    stronami w stałej kolejności (domyślnie po slugu)."""
+    rows: list = []
+    while True:
+        batch = get(context, path, {"order": "slug", **(params or {}), "limit": str(page), "offset": str(len(rows))}) or []
+        rows += batch
+        if len(batch) < page:
+            return rows
+
+
 def item(context: str, definition: str, slug: str, params: dict | None = None) -> dict | None:
     """Jeden rekord po slugu albo None."""
     rows = get(context, definition, {**(params or {}), "slug": f"eq.{slug}", "limit": "1"})
@@ -65,6 +85,13 @@ def update(context: str, definition: str, slug: str, body) -> dict | None:
     """Zmiana jednego rekordu po slugu; zwraca zapisany wiersz."""
     rows = patch(context, definition, body, {"slug": f"eq.{slug}"}, {"Prefer": "return=representation"})
     return rows[0] if rows else None
+
+
+def upload_file(context: str, definition: str, item: str, field: str, filename: str, content: bytes, content_type: str) -> dict:
+    """Wgrywa plik do pola istniejącego rekordu (`POST /api/v7/files/...`, bez rekordu brama
+    odmawia); zwraca opis pliku z jego ścieżką (`path`). Pola nie zmienia - ścieżkę wpisuje wołający."""
+    path = "/files/" + "/".join(quote(part, safe="") for part in (context, definition, item, field))
+    return _request("POST", path, f"POST {path}", params={"filename": filename}, headers={"Content-Type": content_type}, content=content).json()
 
 
 def changes(context: str, definition: str, params: dict) -> Iterator[tuple[str, object]]:
@@ -107,11 +134,37 @@ def _http() -> httpx.Client:
 
 
 def _send(method: str, context: str, path: str, **kwargs):
-    where = f"{method} {context}/{path}"
-    with _calling(where):
-        response = _http().request(method, f"/rest/{context}/{path}", **kwargs)
-    _check(where, response)
+    response = _request(method, f"/rest/{context}/{path}", f"{method} {context}/{path}", **kwargs)
     return response.json() if response.content else None
+
+
+def _request(method: str, url: str, where: str, **kwargs) -> httpx.Response:
+    """Jedno zapytanie z ponowieniami (`RETRY_DELAYS` w `RETRY_BUDGET`); błąd -> `InstapError`
+    z `where` w komunikacie."""
+    repeatable = _repeatable(method, kwargs.get("headers"))
+    started = time.monotonic()
+    for delay in (*RETRY_DELAYS, None):
+        again = delay is not None and time.monotonic() - started + delay < RETRY_BUDGET
+        try:
+            with _calling(where):
+                response = _http().request(method, url, **kwargs)
+        except InstapError as error:
+            # Bez połączenia zapytanie nie doszło do serwera, więc wolno powtórzyć każde.
+            unsent = isinstance(error.__cause__, (httpx.ConnectError, httpx.ConnectTimeout))
+            network = isinstance(error.__cause__, httpx.TransportError)
+            if not (again and network and (repeatable or unsent)):
+                raise
+        else:
+            if not (again and repeatable and response.status_code in RETRY_STATUS):
+                _check(where, response)
+                return response
+        time.sleep(delay)
+
+
+def _repeatable(method: str, headers: dict | None) -> bool:
+    """Odczyt, zmiana po slugu, kasowanie i upsert dają ten sam wynik wysłane drugi raz; zwykły POST
+    (nowy rekord, przejście, RPC, wgranie pliku) nie."""
+    return method in ("GET", "HEAD", "PATCH", "PUT", "DELETE") or "merge-duplicates" in (headers or {}).get("Prefer", "")
 
 
 @contextmanager

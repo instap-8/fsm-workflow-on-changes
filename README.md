@@ -23,7 +23,7 @@ Dockerfile           # obraz bazowy + handlery
 ```bash
 docker build -t moj-workflow . && docker run --rm --env-file .env moj-workflow
 # albo bez Dockera, ta sama wersja co w FROM:
-pip install "git+https://github.com/instap-8/fsm-workflow-on-changes@v0.1.0" -r requirements.txt
+pip install "git+https://github.com/instap-8/fsm-workflow-on-changes@v0.3.0" -r requirements.txt
 INSTAP_URL=https://<instancja>.instap.app INSTAP_KEY=instap_... python -m fsm_workflow_on_changes
 ```
 
@@ -47,7 +47,11 @@ Wszystkie czasy z opisem: [`example/.env.example`](example/.env.example).
 - `wake_at` w zwróconym payloadzie odkłada następny przebieg na tę chwilę (po przejściu); worker
   weźmie proces przy pierwszym przeglądzie po niej.
 - Handler sięga do instancji przez `from fsm_workflow_on_changes import instap`
-  (`get`, `post`, `patch`, `delete`, `item`, `insert`, `upsert`, `update` - jak `instap.py` w `fsm-worker`).
+  (`get`, `get_all`, `post`, `patch`, `delete`, `item`, `insert`, `upsert`, `update`, `upload_file` - jak
+  `instap.py` w `fsm-worker`).
+  Zapytanie, które da się powtórzyć bez skutków ubocznych (odczyt, zmiana po slugu, kasowanie,
+  upsert), klient ponawia po chwilowym błędzie bramy (408, 429, 502-504) albo sieci: po 1, 4 i 15 s.
+  Zwykły POST (nowy rekord, przejście, wgranie pliku) - tylko gdy nie doszedł do serwera.
 - SIGTERM i Ctrl+C kończą bieżący proces i zatrzymują worker.
 
 ## Obraz bazowy
@@ -58,7 +62,7 @@ Kluczy nie ma w nim żadnych - adres instancji i klucz API dostaje kontener z `.
 Projekt dokłada handlery:
 
 ```dockerfile
-FROM ghcr.io/instap-8/fsm-workflow-on-changes:0.1.0
+FROM ghcr.io/instap-8/fsm-workflow-on-changes:0.3.0
 COPY requirements.txt .
 RUN pip install -r requirements.txt && pip check
 COPY . .
