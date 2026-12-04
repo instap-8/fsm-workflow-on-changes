@@ -7,23 +7,27 @@ from fsm_workflow_on_changes.worker import Worker, claimable
 
 
 class FakeApi:
-    """`instap.post` z kolejką odpowiedzi `claim_process`; zapamiętuje resztę wywołań."""
+    """`instap.post` z kolejką odpowiedzi `claim_process`; zapamiętuje resztę wywołań. Funkcje
+    blokady odpowiadają True (blokada dalej tego workera), chyba że `replies` mówi inaczej."""
 
     def __init__(self, claims):
         self.claims = list(claims)
         self.claimed = []
         self.calls = []
+        self.replies = {"rpc/touch_process": True, "rpc/complete_process": True, "rpc/fail_process": True}
 
     def post(self, context, path, body, params=None, headers=None):
         if path == "rpc/claim_process":
             self.claimed.append(body["p_workflow"])
             return self.claims.pop(0) if self.claims else []
         self.calls.append((path, body))
-        return None
+        return self.replies.get(path)
 
 
-def claim(slug="p1", state="s1", payload=None):
-    return [{"process_slug": slug, "current_state": state, "payload": payload, "data": {}}]
+def claim(slug="p1", state="s1", payload=None, token=None):
+    """Odpowiedź `claim_process`; bez `token` taka, jaką daje instancja sprzed żetonów blokady."""
+    process = {"process_slug": slug, "current_state": state, "payload": payload, "data": {}}
+    return [{**process, "lock_token": token, "attempt": 1} if token else process]
 
 
 def subject(monkeypatch, handlers, claims):
@@ -50,6 +54,81 @@ def test_handler_result_becomes_a_transition(monkeypatch):
     assert w.work("w") is True
     assert api.calls == [("transition", {"process": "p1", "action": "go", "payload": {"n": 1}})]
     assert w.work("w") is False  # nic więcej do wzięcia
+
+
+def test_lock_token_finishes_through_complete_process(monkeypatch):
+    done = ("go", {"n": 1, "wake_at": "2026-12-05T06:00:00Z"})
+    w, api = subject(monkeypatch, {"w": {"s1": lambda slug, payload, data: done}}, [claim(token="t1")])
+    assert w.work("w") is True
+    # Jedno wywołanie: przejście i `wake_at` w tej samej transakcji, tylko dla tej blokady.
+    assert api.calls == [
+        (
+            "rpc/complete_process",
+            {"p_process": "p1", "p_token": "t1", "p_action": "go", "p_payload": done[1], "p_wake_at": "2026-12-05T06:00:00Z"},
+        )
+    ]
+
+
+def test_result_of_a_lost_lock_is_dropped(monkeypatch):
+    w, api = subject(monkeypatch, {"w": {"s1": lambda slug, payload, data: ("go", None)}}, [claim(token="t1")])
+    api.replies["rpc/complete_process"] = False
+    assert w.work("w") is True
+    # Proces ma już innego workera: ani przejścia, ani błędu od tego.
+    assert [path for path, _ in api.calls] == ["rpc/complete_process"]
+
+
+def test_failure_carries_the_lock_token(monkeypatch):
+    def boom(slug, payload, data):
+        raise RuntimeError("no network")
+
+    w, api = subject(monkeypatch, {"w": {"s1": boom}}, [claim(token="t1")])
+    w.work("w")
+    [(path, body)] = api.calls
+    assert path == "rpc/fail_process" and body["p_token"] == "t1"
+
+
+def test_heartbeat_runs_while_the_handler_works(monkeypatch):
+    monkeypatch.setattr(worker, "HEARTBEAT_INTERVAL", 0.01)
+
+    def slow(slug, payload, data):
+        time.sleep(0.08)
+        return "go", None
+
+    w, api = subject(monkeypatch, {"w": {"s1": slow}}, [claim(token="t1")])
+    w.work("w")
+    beats = [body for path, body in api.calls if path == "rpc/touch_process"]
+    assert len(beats) >= 2 and beats[0] == {"p_process": "p1", "p_token": "t1"}
+    assert api.calls[-1][0] == "rpc/complete_process"
+    time.sleep(0.05)
+    assert api.calls[-1][0] == "rpc/complete_process"  # po końcu handlera cisza
+
+
+def test_heartbeat_stops_when_the_lock_is_lost(monkeypatch):
+    monkeypatch.setattr(worker, "HEARTBEAT_INTERVAL", 0.01)
+
+    def slow(slug, payload, data):
+        time.sleep(0.08)
+        return "go", None
+
+    w, api = subject(monkeypatch, {"w": {"s1": slow}}, [claim(token="t1")])
+    api.replies["rpc/touch_process"] = False
+    w.work("w")
+    assert [path for path, _ in api.calls].count("rpc/touch_process") == 1
+
+
+def test_without_lock_token_there_is_no_heartbeat(monkeypatch):
+    monkeypatch.setattr(worker, "HEARTBEAT_INTERVAL", 0.01)
+    patched = []
+    monkeypatch.setattr(worker.instap, "patch", lambda *args: patched.append(args))
+
+    def slow(slug, payload, data):
+        time.sleep(0.05)
+        return "go", {"wake_at": "2026-12-05T06:00:00Z"}
+
+    w, api = subject(monkeypatch, {"w": {"s1": slow}}, [claim()])
+    w.work("w")
+    assert [path for path, _ in api.calls] == ["transition"]
+    assert patched == [("fsm", "process", {"wake_at": "2026-12-05T06:00:00Z"}, {"slug": "eq.p1"})]
 
 
 def test_raising_handler_fails_the_process(monkeypatch):

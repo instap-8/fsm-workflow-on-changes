@@ -23,7 +23,7 @@ Dockerfile           # obraz bazowy + handlery
 ```bash
 docker build -t moj-workflow . && docker run --rm --env-file .env moj-workflow
 # albo bez Dockera, ta sama wersja co w FROM:
-pip install "git+https://github.com/instap-8/fsm-workflow-on-changes@v0.3.0" -r requirements.txt
+pip install "git+https://github.com/instap-8/fsm-workflow-on-changes@v0.4.0" -r requirements.txt
 INSTAP_URL=https://<instancja>.instap.app INSTAP_KEY=instap_... python -m fsm_workflow_on_changes
 ```
 
@@ -32,6 +32,7 @@ INSTAP_URL=https://<instancja>.instap.app INSTAP_KEY=instap_... python -m fsm_wo
 | `INSTAP_URL` | - | adres instancji, bez `/api/v7` |
 | `INSTAP_KEY` | - | klucz API konta z rolą `admin` (GUI -> konto -> API Keys) |
 | `POLL_INTERVAL` | `60` | sekundy między przeglądami wszystkich workflow; najdłuższe czekanie procesu, gdy strumień nie działa, i spóźnienie po `wake_at` |
+| `HEARTBEAT_INTERVAL` | `30` | sekundy między znakami życia procesu, nad którym pracuje handler; `lock_timeout` workflow ma być kilka razy dłuższy |
 | `STREAM_SILENCE` | `45` | tyle sekund ciszy na strumieniu (ping co 30 s) znaczy, że połączenie umarło; musi być > 30 |
 | `STREAM_RETRY_DELAYS` | `1,2,5,10,30` | przerwy przed kolejnymi próbami połączenia ze strumieniem; dalej co ostatnią |
 | `REQUEST_TIMEOUT` | `30` | najdłuższe czekanie na odpowiedź instancji i na połączenie ze strumieniem |
@@ -46,6 +47,9 @@ Wszystkie czasy z opisem: [`example/.env.example`](example/.env.example).
   akcję; wyjątek albo zły zwrot kończy się `fail_process` z opisem w `last_error`.
 - `wake_at` w zwróconym payloadzie odkłada następny przebieg na tę chwilę (po przejściu); worker
   weźmie proces przy pierwszym przeglądzie po niej.
+- Handler może pracować dowolnie długo: worker w tym czasie sam daje bazie znak życia
+  („Blokada procesu” niżej). Jego skutki poza Instapem mogą się jednak powtórzyć, gdy worker
+  padnie w połowie, a workflow ma `lock_timeout` - proces weźmie wtedy następny worker.
 - Handler sięga do instancji przez `from fsm_workflow_on_changes import instap`
   (`get`, `get_all`, `post`, `patch`, `delete`, `item`, `insert`, `upsert`, `update`, `upload_file` - jak
   `instap.py` w `fsm-worker`).
@@ -62,7 +66,7 @@ Kluczy nie ma w nim żadnych - adres instancji i klucz API dostaje kontener z `.
 Projekt dokłada handlery:
 
 ```dockerfile
-FROM ghcr.io/instap-8/fsm-workflow-on-changes:0.3.0
+FROM ghcr.io/instap-8/fsm-workflow-on-changes:0.4.0
 COPY requirements.txt .
 RUN pip install -r requirements.txt && pip check
 COPY . .
@@ -80,6 +84,28 @@ działającego workera, dopóki projekt nie podbije `FROM`.
 **Nowa wersja:** podbij `version` w `pyproject.toml`, scal na `main`, wypchnij tag `v<wersja>`.
 Workflow [`image.yml`](.github/workflows/image.yml) puszcza testy, sprawdza, czy tag zgadza się
 z `pyproject.toml`, i publikuje obraz.
+
+## Blokada procesu
+
+`claim_process` oddaje z procesem **żeton blokady** (`lock_token`), ważny do przejścia albo błędu.
+Worker pokazuje go przy każdym kroku:
+
+- podczas pracy handlera osobny wątek woła co `HEARTBEAT_INTERVAL` (30 s) `touch_process` - znak
+  życia zapisany w `fsm.process.heartbeat_at`;
+- wynik handlera zapisuje `complete_process`: przejście i `wake_at` z payloadu w jednej transakcji,
+  tylko gdy proces dalej trzyma ten żeton;
+- błąd zapisuje `fail_process` z żetonem.
+
+Gdy workflow ma ustawiony `lock_timeout` (`fsm.workflow`), blokada bez znaku życia przez ten czas
+wygasa przy następnym `claim_process`: proces wraca do kolejki i bierze go inny worker z nowym
+żetonem, a po `max_attempts` takich podejściach (domyślnie 3) staje z opisem w `last_error`.
+Worker, któremu blokada przepadła (zawiesił się, stracił sieć, ktoś zdjął ją w GUI), dowiaduje
+się o tym z odpowiedzi `false`: handlera nie przerywa, ale jego wynik jest odrzucany i idzie tylko
+do logu. `lock_timeout` ma być kilka razy dłuższy niż `HEARTBEAT_INTERVAL`, a bez niego blokada
+nie wygasa i zdejmuje ją człowiek w GUI.
+
+Instancja sprzed migracji `20261204120000_fsm_lock_expiry` nie daje żetonu. Worker pracuje tam jak
+do wersji 0.3: bez znaku życia, z przejściem przez `POST fsm/transition` i osobnym zapisem `wake_at`.
 
 ## Jak czeka na pracę
 

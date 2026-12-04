@@ -1,13 +1,16 @@
 """Pętla workera: czeka na pracę, bierze proces, woła handler jego stanu i odpowiada przejściem
-albo `fail_process`. Na co czeka i czemu tak: README, „Jak czeka na pracę”.
+albo `fail_process`. Na co czeka i czemu tak: README, „Jak czeka na pracę”; czyja jest blokada
+procesu: README, „Blokada procesu”.
 """
 
 import logging
 import os
 import signal
 import socket
+import threading
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import handler_files, instap
@@ -20,6 +23,9 @@ WORKER_ID = f"{socket.gethostname()}_{os.getpid()}"
 # Sekundy między przeglądami całości. Przegląd bierze procesy, o których strumień nie powie
 # (minął `wake_at`, zdarzenie zginęło, strumień nie działa), więc to zarazem najdłuższe czekanie.
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "60"))
+# Sekundy między znakami życia procesu, który worker trzyma. Blokada wygasa po `lock_timeout`
+# workflow bez znaku życia, więc ten limit ma być kilka razy dłuższy.
+HEARTBEAT_INTERVAL = float(os.environ.get("HEARTBEAT_INTERVAL", "30"))
 # Błąd ląduje w `last_error` procesu - koniec śladu stosu wystarczy.
 ERROR_LIMIT = 2000
 
@@ -100,40 +106,96 @@ class Worker:
 
         process = claimed[0]
         slug, state = process["process_slug"], process["current_state"]
+        # Żeton tej jednej blokady. Instancja sprzed migracji `fsm_lock_expiry` go nie daje: proces
+        # idzie wtedy bez znaku życia i kończy się zwykłym przejściem (blokada tam nie wygasa).
+        token = process.get("lock_token")
         log.info(f"{slug}: {workflow}/{state}")
         try:
-            action, payload = checked(self.handlers[workflow][state](slug, process["payload"], process["data"]))
+            with heartbeat(slug, token):
+                action, payload = checked(self.handlers[workflow][state](slug, process["payload"], process["data"]))
         except Exception as error:
-            self.fail(slug, describe(error))
+            self.fail(slug, token, describe(error))
             return True
         try:
-            instap.post("fsm", "transition", {"process": slug, "action": action, "payload": payload})
+            held = self.finish(slug, token, action, payload)
         except instap.InstapError as error:
-            self.fail(slug, f"transition {action}: {error}")
+            self.fail(slug, token, f"transition {action}: {error}")
             return True
 
-        log.info(f"{slug}: {state} -> {action}")
-        if payload and payload.get("wake_at"):
-            self.set_wake_at(slug, payload["wake_at"])
+        if held:
+            log.info(f"{slug}: {state} -> {action}")
+        else:
+            log.warning(f"{slug}: {LOCK_LOST}, przejście {action} odrzucone")
         return True
 
-    def fail(self, slug: str, error: str) -> None:
+    def finish(self, slug: str, token: str | None, action: str, payload: dict | None) -> bool:
+        """Kończy pracę przejściem. Z żetonem robi to `complete_process`: przejście tylko wtedy, gdy
+        proces dalej trzyma ta blokada (False, gdy wygasła albo ktoś ją zdjął), w jednej transakcji
+        z `wake_at` z payloadu - nim handler odkłada następny przebieg na konkretną chwilę."""
+        wake_at = (payload or {}).get("wake_at")
+        if token:
+            return instap.post(
+                "fsm",
+                "rpc/complete_process",
+                {"p_process": slug, "p_token": token, "p_action": action, "p_payload": payload, "p_wake_at": wake_at},
+            )
+        instap.post("fsm", "transition", {"process": slug, "action": action, "payload": payload})
+        if wake_at:
+            self.set_wake_at(slug, wake_at)
+        return True
+
+    def fail(self, slug: str, token: str | None, error: str) -> None:
         """Zwalnia proces z błędem w `last_error`. Czeka na „Ponów” w GUI albo przejście z
         zewnątrz - handler działa poza Instapem, więc samo ponowienie powtórzyłoby jego skutki."""
         log.error(f"{slug}: {error}")
+        body = {"p_process": slug, "p_worker_id": WORKER_ID, "p_error": error}
         try:
-            instap.post("fsm", "rpc/fail_process", {"p_process": slug, "p_worker_id": WORKER_ID, "p_error": error})
+            if instap.post("fsm", "rpc/fail_process", {**body, "p_token": token} if token else body) is False:
+                log.warning(f"{slug}: {LOCK_LOST}, błąd nie trafił do procesu")
         except instap.InstapError as e:
             log.error(f"fail_process {slug}: {e}")
 
     def set_wake_at(self, slug: str, wake_at: str) -> None:
-        """Handler może odłożyć następny przebieg na konkretną chwilę: `wake_at` w payloadzie.
-        Przejście ustawia `wake_at` z `delay` akcji, więc nadpisujemy go dopiero po nim. Błąd nie
-        cofa przejścia - proces obudzi się wcześniej i handler ustawi termin ponownie."""
+        """`wake_at` z payloadu na instancji bez `complete_process`. Przejście ustawia `wake_at`
+        z `delay` akcji, więc nadpisujemy go dopiero po nim. Błąd nie cofa przejścia - proces
+        obudzi się wcześniej i handler ustawi termin ponownie."""
         try:
             instap.patch("fsm", "process", {"wake_at": wake_at}, {"slug": f"eq.{slug}"})
         except instap.InstapError as error:
             log.warning(f"{slug}: nie ustawiono wake_at={wake_at}: {error}")
+
+
+LOCK_LOST = "blokada nie jest już tego workera (wygasła albo ktoś ją zdjął)"
+
+
+@contextmanager
+def heartbeat(slug: str, token: str | None):
+    """Na czas pracy handlera wysyła co `HEARTBEAT_INTERVAL` znak życia (`touch_process`): po nim
+    baza odróżnia długą pracę od martwego workera. Handlera nie przerywa - gdy blokada przepadła,
+    jego wynik odrzuci `complete_process`."""
+    if not token:
+        yield
+        return
+    finished = threading.Event()
+
+    def beat() -> None:
+        while not finished.wait(HEARTBEAT_INTERVAL):
+            try:
+                held = instap.post("fsm", "rpc/touch_process", {"p_process": slug, "p_token": token})
+            except instap.InstapError as error:
+                log.warning(f"{slug}: znak życia nie doszedł: {error}")
+                continue
+            if not held:
+                # Odpowiedź po końcu handlera to nie strata: przejście właśnie zwolniło blokadę.
+                if not finished.is_set():
+                    log.warning(f"{slug}: {LOCK_LOST}, handler pracuje dalej")
+                return
+
+    threading.Thread(target=beat, name=f"heartbeat {slug}", daemon=True).start()
+    try:
+        yield
+    finally:
+        finished.set()
 
 
 def checked(result) -> tuple[str, dict | None]:

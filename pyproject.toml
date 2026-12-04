@@ -1,6 +1,6 @@
 [project]
 name = "fsm-workflow-on-changes"
-version = "0.3.0"
+version = "0.4.0"
 description = "Worker procesów FSM Instapa, który czeka na pracę na strumieniu zmian /api/v7/changes"
 readme = "README.md"
 requires-python = ">=3.12"
