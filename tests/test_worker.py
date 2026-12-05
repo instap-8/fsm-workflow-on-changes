@@ -1,8 +1,9 @@
+import re
 import threading
 import time
 from collections import Counter
 
-from fsm_workflow_on_changes import worker
+from fsm_workflow_on_changes import HandlerError, worker
 from fsm_workflow_on_changes.worker import Worker, claimable
 
 
@@ -138,7 +139,19 @@ def test_raising_handler_fails_the_process(monkeypatch):
     w, api = subject(monkeypatch, {"w": {"s1": boom}}, [claim()])
     assert w.work("w") is True
     [(path, body)] = api.calls
-    assert path == "rpc/fail_process" and body["p_process"] == "p1" and "RuntimeError: no network" in body["p_error"]
+    assert path == "rpc/fail_process" and body["p_process"] == "p1"
+    # Jedna linia z miejscem w kodzie - ślad stosu idzie do logu, nie do `last_error`, który widać w GUI.
+    assert re.fullmatch(r"RuntimeError: no network \(test_worker\.py:\d+\)", body["p_error"])
+
+
+def test_handler_error_leaves_only_its_message_for_people(monkeypatch):
+    def refuse(slug, payload, data):
+        raise HandlerError("PCS nie trzyma trybu „Wyłączony”")
+
+    w, api = subject(monkeypatch, {"w": {"s1": refuse}}, [claim()])
+    w.work("w")
+    [(path, body)] = api.calls
+    assert (path, body["p_error"]) == ("rpc/fail_process", "PCS nie trzyma trybu „Wyłączony”")
 
 
 def test_handler_without_action_fails_the_process(monkeypatch):

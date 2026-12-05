@@ -17,6 +17,11 @@ from . import handler_files, instap
 from .listener import Listener
 from .wakeups import Wakeups
 
+
+class HandlerError(Exception):
+    """Handler odmawia z powodem dla człowieka (sytuacja przewidziana, nie błąd w kodzie): proces staje
+    z samym komunikatem w `last_error`, bez typu wyjątku i miejsca w kodzie."""
+
 log = logging.getLogger(__name__)
 
 WORKER_ID = f"{socket.gethostname()}_{os.getpid()}"
@@ -114,6 +119,8 @@ class Worker:
             with heartbeat(slug, token):
                 action, payload = checked(self.handlers[workflow][state](slug, process["payload"], process["data"]))
         except Exception as error:
+            # Pełny ślad stosu tylko do logu; do `last_error` (widać go w GUI) jedna linia.
+            log.error(f"{slug}: {workflow}/{state}", exc_info=error)
             self.fail(slug, token, describe(error))
             return True
         try:
@@ -213,7 +220,11 @@ def checked(result) -> tuple[str, dict | None]:
 
 
 def describe(error: Exception) -> str:
-    """`Typ: komunikat` z ostatnimi ramkami stosu - bez nich z rekordu procesu nie widać, na
-    którym kroku handlera to padło."""
-    trace = "".join(traceback.format_exception(type(error), error, error.__traceback__, limit=-4))
-    return trace.strip()[-ERROR_LIMIT:]
+    """Opis do `last_error`, który widzi człowiek w GUI: przy `HandlerError` sam komunikat handlera,
+    przy innym wyjątku jedna linia `Typ: komunikat (plik.py:linia)` - miejsce w kodzie, bez śladu
+    stosu (ten idzie do logu)."""
+    if isinstance(error, HandlerError):
+        return str(error)[:ERROR_LIMIT]
+    frames = traceback.extract_tb(error.__traceback__)
+    where = f" ({Path(frames[-1].filename).name}:{frames[-1].lineno})" if frames else ""
+    return f"{type(error).__name__}: {error}{where}"[:ERROR_LIMIT]

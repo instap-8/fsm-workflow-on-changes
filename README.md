@@ -23,7 +23,7 @@ Dockerfile           # obraz bazowy + handlery
 ```bash
 docker build -t moj-workflow . && docker run --rm --env-file .env moj-workflow
 # albo bez Dockera, ta sama wersja co w FROM:
-pip install "git+https://github.com/instap-8/fsm-workflow-on-changes@v0.4.0" -r requirements.txt
+pip install "git+https://github.com/instap-8/fsm-workflow-on-changes@v0.4.1" -r requirements.txt
 INSTAP_URL=https://<instancja>.instap.app INSTAP_KEY=instap_... python -m fsm_workflow_on_changes
 ```
 
@@ -44,7 +44,10 @@ Wszystkie czasy z opisem: [`example/.env.example`](example/.env.example).
   przy starcie i nie wstaje, gdy któregoś nie ma, plik nie ma `handle()` albo leży luzem
   w `handlers/` (kod wspólny idzie do `lib/`). Katalog od `_` to nie workflow - worker go pomija.
 - Stan, w którym proces czeka na człowieka albo płatność, **nie ma pliku**. Handler zawsze zwraca
-  akcję; wyjątek albo zły zwrot kończy się `fail_process` z opisem w `last_error`.
+  akcję; wyjątek albo zły zwrot kończy się `fail_process` z opisem w `last_error`. `last_error` widać
+  w GUI, więc to jedna linia: przy `raise HandlerError("…")` (sytuacja przewidziana, np. urządzenie nie
+  przyjęło polecenia) sam komunikat dla człowieka, przy innym wyjątku `Typ: komunikat (plik.py:linia)`.
+  Pełny ślad stosu idzie tylko do logu workera.
 - `wake_at` w zwróconym payloadzie odkłada następny przebieg na tę chwilę (po przejściu); worker
   weźmie proces przy pierwszym przeglądzie po niej.
 - Handler może pracować dowolnie długo: worker w tym czasie sam daje bazie znak życia
@@ -66,7 +69,7 @@ Kluczy nie ma w nim żadnych - adres instancji i klucz API dostaje kontener z `.
 Projekt dokłada handlery:
 
 ```dockerfile
-FROM ghcr.io/instap-8/fsm-workflow-on-changes:0.4.0
+FROM ghcr.io/instap-8/fsm-workflow-on-changes:0.4.1
 COPY requirements.txt .
 RUN pip install -r requirements.txt && pip check
 COPY . .
